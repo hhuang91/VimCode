@@ -8,7 +8,10 @@
 -- whoever runs the server. Launching one from here is a convenience behind an
 -- explicit command (:LlamaServerStart) or an explicit opt-in
 -- (NVIM_LLAMA_AUTOSTART), because a model is several GB of download and of
--- memory that nobody should get just for opening an editor.
+-- memory that nobody should get just for opening an editor. Even then the
+-- download needs its own yes: a launch runs llama-server with --offline, and
+-- only :LlamaServerStart, after asking, lets it fetch a missing model.
+-- NVIM_LLAMA_AUTOSTART never downloads.
 --
 -- All of it is configured through environment variables: every setting is per
 -- machine, and this repo is shared between machines.
@@ -282,12 +285,16 @@ local function cannot_launch()
 end
 
 --- Spawn a detached llama-server for the configured URL.
+---@param offline boolean only use model files already on disk, never download
 ---@param on_exit fun(code: integer) if it exits while this Neovim runs
 ---@return string? err
-local function spawn(on_exit)
+local function spawn(offline, on_exit)
   -- Later arguments win. The idle unload is a default the model arguments may
   -- override; host and port come last because they have to match the URL.
   local args = { "--sleep-idle-seconds", "1800" }
+  if offline then
+    args[#args + 1] = "--offline"
+  end
   vim.list_extend(args, model_args)
   vim.list_extend(args, {
     "--host",
@@ -347,6 +354,9 @@ local function await(opts)
   local started = uv.now()
   local spawned, announced = false, false
   local exit_code ---@type integer? once the server spawned for this wait has exited
+  -- A launch first runs with --offline, so it starts only from files already
+  -- on disk. Downloading the model (several GB) takes a yes at a prompt.
+  local offline = true
   local step
 
   -- Checked after every pause: once the server has been switched, this wait
@@ -378,8 +388,9 @@ local function await(opts)
     if not announced and (opts.verbose or elapsed > SLOW_MS) then
       announced = true
       notify(
-        spawned and "Starting llama-server (a first run downloads the model)…"
-          or ("Waiting for the server at %s to finish starting…"):format(M.url)
+        not spawned and ("Waiting for the server at %s to finish starting…"):format(M.url)
+          or offline and "Starting llama-server…"
+          or "Downloading the model, then starting llama-server…"
       )
     end
     vim.defer_fn(step, POLL_MS)
@@ -402,7 +413,7 @@ local function await(opts)
         unlock(lock)
         return again() -- launched earlier and still on its way up: wait for that one
       end
-      local err = spawn(function(code)
+      local err = spawn(offline, function(code)
         exit_code = code
       end)
       unlock(lock)
@@ -412,6 +423,30 @@ local function await(opts)
       spawned = true
       again()
     end)
+  end
+
+  -- The --offline launch exited before answering: most likely its model is
+  -- not on disk yet. (A llama-server too old for --offline ends up here as
+  -- well, and the launch that follows a yes works for it.)
+  local function offer_download()
+    local why = "llama-server could not start from the files on this machine,"
+      .. " most likely because its model has not been downloaded yet"
+    if not opts.verbose then
+      -- Nobody asked for anything at startup, so nobody is asked to download.
+      return finish(("%s (see %s). :LlamaServerStart offers to download it."):format(why, M.log_path()))
+    end
+    local model = model_args == DEFAULT_MODEL_ARGS and "Qwen2.5-Coder 7B (about 8 GB)"
+      or "the model NVIM_LLAMA_SERVER_ARGS names"
+    local choice = vim.fn.confirm(("%s.\n\nDownload %s now?"):format(why, model), "&Download\n&Cancel", 2)
+    if not current() then
+      return
+    end
+    if choice ~= 1 then
+      return finish(("Nothing downloaded. What llama-server reported is in %s"):format(M.log_path()))
+    end
+    offline, spawned, announced, exit_code = false, false, false, nil
+    started = uv.now() -- the download gets the whole GIVE_UP_MS
+    launch()
   end
 
   step = function()
@@ -430,6 +465,8 @@ local function await(opts)
         -- Something answers, but nothing that waiting will make ready:
         -- another service on that port, or a rejected API key.
         finish(("%s answered HTTP %s on /health"):format(M.url, status))
+      elseif spawned and exit_code and offline then
+        offer_download()
       elseif spawned and exit_code then
         finish(("llama-server exited with code %d before answering; see %s"):format(exit_code, M.log_path()))
       elseif spawned then

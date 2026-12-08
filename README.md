@@ -159,9 +159,11 @@ Where the server comes from is up to you:
   ```
 
 - __`:LlamaServerStart`__ launches a local server in the background and
-  connects to it, for when you want suggestions now and none is running.
+  connects to it, for when you want suggestions now and none is running. If
+  the model has not been downloaded yet, it asks before downloading it.
 - __`NVIM_LLAMA_AUTOSTART=1`__ does the same at every start, on machines where
-  you want it to just be there.
+  you want it to just be there. It never downloads: until the model is on
+  disk, it says so and leaves the download to `:LlamaServerStart`.
 - __Another machine__: point `NVIM_LLAMA_URL` at it, e.g.
   `http://gpu-box:8012`. The server has to listen on an address this machine
   can reach (`--host`), and the code around your cursor is sent to it, so keep
@@ -182,7 +184,10 @@ brew install llama.cpp        # MacOS / Linux
 ```
 
 A server launched by Neovim runs Qwen2.5-Coder 7B: an ~8 GB download the first
-time, then about 9 GB of GPU memory while the model is loaded. It keeps running
+time, which happens only after you say yes, then about 9 GB of GPU memory while
+the model is loaded. A launch starts llama-server with `--offline`, so it only
+uses model files already on disk; the download prompt appears when that fails,
+and answering yes launches it again without `--offline`. It keeps running
 after Neovim exits, so every Neovim on the machine shares one copy and
 reopening the editor costs nothing. It unloads the model after 30 idle minutes
 (the next suggestion then takes about 15 seconds while it reloads), and
@@ -198,7 +203,7 @@ reopening the editor costs nothing. It unloads the model after 30 idle minutes
 | Command | Action |
 | --- | --- |
 | `:LlamaConnect [url]` | turn suggestions on if the server answers; never starts one. A URL switches to that server for this session |
-| `:LlamaServerStart [url]` | launch a local server unless one answers already, then connect |
+| `:LlamaServerStart [url]` | launch a local server unless one answers already, then connect; asks before downloading a model |
 | `:LlamaServerStop` | turn suggestions off and stop the llama-server on the configured port |
 | `:LlamaToggle` | suggestions off and on for this session, without checking the server |
 
