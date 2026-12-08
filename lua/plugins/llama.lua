@@ -2,6 +2,17 @@
 -- lua/config/llamaserver.lua knows where the server is and decides when to
 -- talk to it. Replaces GitHub Copilot. See README, "Local AI completion".
 
+-- The parts of llama.vim's config that say where its requests go. llama.vim
+-- reads them on every request, so changing them switches servers.
+local function server_settings()
+  local server = require("config.llamaserver")
+  return {
+    endpoint_fim = server.url .. "/infill",
+    endpoint_inst = server.url .. "/v1/chat/completions",
+    api_key = server.api_key or "",
+  }
+end
+
 return {
   {
     "ggml-org/llama.vim",
@@ -13,11 +24,7 @@ return {
       return vim.fn.executable("curl") == 1
     end,
     init = function()
-      local server = require("config.llamaserver")
-      vim.g.llama_config = {
-        endpoint_fim = server.url .. "/infill",
-        endpoint_inst = server.url .. "/v1/chat/completions",
-        api_key = server.api_key or "",
+      vim.g.llama_config = vim.tbl_extend("force", server_settings(), {
         -- Turned on from `config` below, and only once the server has answered.
         enable_at_startup = false,
         show_info = 0, -- no timing stats after the ghost text
@@ -44,7 +51,7 @@ return {
         keymap_inst_accept = "",
         keymap_inst_cancel = "",
         keymap_debug_toggle = "",
-      }
+      })
 
       -- The plugin's default hint colour is bright orange; make it read as
       -- ghost text in every colorscheme.
@@ -61,6 +68,27 @@ return {
         vim.fn["llama#enable"]()
       end
 
+      local function disable()
+        -- llama#disable() throws unless llama#enable() has run at some point.
+        if vim.fn.exists("#llama") == 1 then
+          vim.fn["llama#disable"]()
+        end
+      end
+
+      -- Re-read the NVIM_LLAMA_* variables, after setting NVIM_LLAMA_URL to the
+      -- command's argument if it has one. On a new address or key, suggestions
+      -- go off until the new server answers, and :LlamaServerStart/Stop act on
+      -- the new address from then on.
+      local function use(args)
+        if args.args ~= "" then
+          vim.env.NVIM_LLAMA_URL = args.args
+        end
+        if server.reload() then
+          disable()
+          vim.g.llama_config = vim.tbl_extend("force", vim.g.llama_config, server_settings())
+        end
+      end
+
       -- LazyVim's blink.cmp <Tab> runs this after "accept the menu item" and
       -- before falling back to a literal tab.
       LazyVim.cmp.actions.ai_accept = function()
@@ -74,17 +102,22 @@ return {
         end
       end
 
-      vim.api.nvim_create_user_command("LlamaConnect", function()
+      vim.api.nvim_create_user_command("LlamaConnect", function(args)
+        use(args)
         server.connect(enable)
-      end, { desc = "Turn suggestions on if the llama.cpp server at NVIM_LLAMA_URL answers" })
-      vim.api.nvim_create_user_command("LlamaServerStart", function()
+      end, {
+        nargs = "?",
+        desc = "Turn suggestions on if the llama.cpp server at NVIM_LLAMA_URL (or the URL given) answers",
+      })
+      vim.api.nvim_create_user_command("LlamaServerStart", function(args)
+        use(args)
         server.start(enable)
-      end, { desc = "Launch a local llama.cpp server unless one answers already, then turn suggestions on" })
+      end, {
+        nargs = "?",
+        desc = "Launch a local llama.cpp server unless one answers already, then turn suggestions on",
+      })
       vim.api.nvim_create_user_command("LlamaServerStop", function()
-        -- llama#disable() throws unless llama#enable() has run at some point.
-        if vim.fn.exists("#llama") == 1 then
-          vim.fn["llama#disable"]()
-        end
+        disable()
         server.stop()
       end, { desc = "Turn suggestions off and stop the local llama.cpp server, freeing its memory" })
 

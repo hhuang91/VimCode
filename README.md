@@ -167,6 +167,12 @@ Where the server comes from is up to you:
   can reach (`--host`), and the code around your cursor is sent to it, so keep
   it on a network you trust. `--api-key` on the server plus
   `NVIM_LLAMA_API_KEY` here adds a token.
+- __Switching mid-session__: `:LlamaConnect http://gpu-box:8012` moves to
+  another server without restarting Neovim. Suggestions stay off until it
+  answers, the old server is left alone, and `:LlamaServerStart`/`Stop` act on
+  the new address for the rest of the session. Both commands also re-read the
+  `NVIM_LLAMA_*` variables, so `:let $NVIM_LLAMA_API_KEY = '…'` followed by
+  `:LlamaConnect` works too.
 
 llama.cpp is only needed on the machine that runs the server:
 
@@ -191,8 +197,8 @@ reopening the editor costs nothing. It unloads the model after 30 idle minutes
 
 | Command | Action |
 | --- | --- |
-| `:LlamaConnect` | turn suggestions on if the server answers; never starts one |
-| `:LlamaServerStart` | launch a local server unless one answers already, then connect |
+| `:LlamaConnect [url]` | turn suggestions on if the server answers; never starts one. A URL switches to that server for this session |
+| `:LlamaServerStart [url]` | launch a local server unless one answers already, then connect |
 | `:LlamaServerStop` | turn suggestions off and stop the llama-server on the configured port |
 | `:LlamaToggle` | suggestions off and on for this session, without checking the server |
 

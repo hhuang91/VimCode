@@ -19,6 +19,10 @@
 --   NVIM_LLAMA_SERVER_ARGS  model arguments for a launched server
 --                           (default --fim-qwen-7b-default)
 --
+-- They are read at startup and again by every :LlamaConnect and
+-- :LlamaServerStart (M.reload), which also accept a URL that replaces
+-- NVIM_LLAMA_URL for the rest of the session.
+--
 -- llama.vim itself only speaks HTTP and copes badly with a server that is not
 -- there (every keystroke echoes "FIM job failed"), so the plugin is kept
 -- disabled until /health answers.
@@ -111,17 +115,34 @@ local function split_args(line)
   return args
 end
 
-local target = parse_url(env("NVIM_LLAMA_URL") or DEFAULT_URL)
--- An allowlist, so that a value like "false" or a typo never opts a machine in
--- to a multi-GB download.
-local autostart = vim.list_contains({ "1", "true", "yes", "on" }, (env("NVIM_LLAMA_AUTOSTART") or ""):lower())
--- Someone set this machine up for a server, so its absence is worth a message.
-local configured = autostart or env("NVIM_LLAMA_URL") ~= nil
-local raw_args = env("NVIM_LLAMA_SERVER_ARGS")
-local model_args = raw_args and split_args(raw_args) or DEFAULT_MODEL_ARGS
+local target, autostart, configured, model_args
+-- Counts changes of server. A wait for the previous one (still polling a model
+-- that is loading, say) sees the count move and drops out without a word.
+local generation = 0
 
-M.url = target.url ---@type string base URL, no trailing slash
-M.api_key = env("NVIM_LLAMA_API_KEY") ---@type string?
+--- Read the settings from the environment, again.
+---@return boolean changed whether the address or the API key differs from before
+function M.reload()
+  local old_url, old_key = M.url, M.api_key
+  target = parse_url(env("NVIM_LLAMA_URL") or DEFAULT_URL)
+  -- An allowlist, so that a value like "false" or a typo never opts a machine
+  -- in to a multi-GB download.
+  autostart = vim.list_contains({ "1", "true", "yes", "on" }, (env("NVIM_LLAMA_AUTOSTART") or ""):lower())
+  -- Someone set this machine up for a server, so its absence is worth a message.
+  configured = autostart or env("NVIM_LLAMA_URL") ~= nil
+  local raw_args = env("NVIM_LLAMA_SERVER_ARGS")
+  model_args = raw_args and split_args(raw_args) or DEFAULT_MODEL_ARGS
+
+  M.url = target.url ---@type string base URL, no trailing slash
+  M.api_key = env("NVIM_LLAMA_API_KEY") ---@type string?
+  if M.url == old_url and M.api_key == old_key then
+    return false
+  end
+  generation = generation + 1
+  return true
+end
+
+M.reload()
 
 local function notify(msg, level)
   vim.notify(msg, level or vim.log.levels.INFO, { title = "llama.vim" })
@@ -208,9 +229,10 @@ end
 --   * the pid file remembers the server that was spawned, so a later launch
 --     can tell that one is already on its way even though nothing answers yet.
 
---- Take the launch lock. `false` means another Neovim is launching right now.
-local function try_lock()
-  local path = state_file("lock")
+--- Take the launch lock at `path`. `false` means another Neovim is launching
+--- right now. The caller keeps the path: the server may change before unlock.
+---@param path string
+local function try_lock(path)
   vim.fn.mkdir(vim.fs.dirname(path), "p")
   local fd, _, code = uv.fs_open(path, "wx", 420) -- 0644; EEXIST if the file is there
   if fd then
@@ -228,8 +250,9 @@ local function try_lock()
   return false
 end
 
-local function unlock()
-  uv.fs_unlink(state_file("lock"))
+---@param path string
+local function unlock(path)
+  uv.fs_unlink(path)
 end
 
 --- The server launched from a Neovim earlier, if it is still running.
@@ -258,12 +281,10 @@ local function cannot_launch()
   end
 end
 
--- Exit code of the server spawned by this Neovim, once it has exited.
-local spawned_exit ---@type integer?
-
 --- Spawn a detached llama-server for the configured URL.
+---@param on_exit fun(code: integer) if it exits while this Neovim runs
 ---@return string? err
-local function spawn()
+local function spawn(on_exit)
   -- Later arguments win. The idle unload is a default the model arguments may
   -- override; host and port come last because they have to match the URL.
   local args = { "--sleep-idle-seconds", "1800" }
@@ -277,7 +298,6 @@ local function spawn()
     M.log_path(),
   })
 
-  spawned_exit = nil
   local handle, pid
   -- Detached, and deliberately outliving Neovim: loading the model takes a
   -- while, and every Neovim instance on the machine shares the one copy.
@@ -289,8 +309,8 @@ local function spawn()
     detached = true,
     hide = true, -- no console window on Windows
   }, function(code)
-    spawned_exit = code
     handle:close()
+    on_exit(code)
   end)
   if not handle then
     return "llama-server failed to start: " .. tostring(pid)
@@ -304,7 +324,7 @@ local function spawn()
   end
 end
 
-local waiting = false
+local waiting ---@type integer? the `generation` the wait in progress is for
 
 ---@class LlamaAwaitOpts
 ---@field launch boolean start a local server if nothing is listening
@@ -316,19 +336,27 @@ local waiting = false
 --- it will not.
 ---@param opts LlamaAwaitOpts
 local function await(opts)
-  if waiting then
+  if waiting == generation then
     if opts.verbose then
       notify("Already waiting for the server at " .. M.url)
     end
     return
   end
-  waiting = true
+  local gen = generation
+  waiting = gen
   local started = uv.now()
   local spawned, announced = false, false
+  local exit_code ---@type integer? once the server spawned for this wait has exited
   local step
 
+  -- Checked after every pause: once the server has been switched, this wait
+  -- stops, and the one for the new server does the talking.
+  local function current()
+    return gen == generation
+  end
+
   local function finish(err)
-    waiting = false
+    waiting = nil
     if err then
       opts.on_fail(err)
       return
@@ -362,16 +390,22 @@ local function await(opts)
     if why then
       return finish(("No llama.cpp server answers at %s, and %s"):format(M.url, why))
     end
-    if not try_lock() then
+    local lock = state_file("lock")
+    if not try_lock(lock) then
       return again() -- another Neovim is in the middle of launching one
     end
     launched_server(function(pid)
+      if not current() then
+        return unlock(lock)
+      end
       if pid then
-        unlock()
+        unlock(lock)
         return again() -- launched earlier and still on its way up: wait for that one
       end
-      local err = spawn()
-      unlock()
+      local err = spawn(function(code)
+        exit_code = code
+      end)
+      unlock(lock)
       if err then
         return finish(err)
       end
@@ -381,7 +415,13 @@ local function await(opts)
   end
 
   step = function()
+    if not current() then
+      return
+    end
     M.probe(function(ready, status)
+      if not current() then
+        return
+      end
       if ready then
         finish()
       elseif status == "503" then
@@ -390,8 +430,8 @@ local function await(opts)
         -- Something answers, but nothing that waiting will make ready:
         -- another service on that port, or a rejected API key.
         finish(("%s answered HTTP %s on /health"):format(M.url, status))
-      elseif spawned and spawned_exit then
-        finish(("llama-server exited with code %d before answering; see %s"):format(spawned_exit, M.log_path()))
+      elseif spawned and exit_code then
+        finish(("llama-server exited with code %d before answering; see %s"):format(exit_code, M.log_path()))
       elseif spawned then
         again() -- ours has not opened its port yet
       elseif opts.launch then
