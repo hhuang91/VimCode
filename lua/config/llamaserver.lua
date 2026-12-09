@@ -188,9 +188,10 @@ local function is_llama_server(pid, cb)
   end)
 end
 
---- Ask /health once.
----@param cb fun(ready: boolean, status: string?) status is the HTTP status, nil when nothing answered at all
-function M.probe(cb)
+--- GET `path` on the server, with the API key if there is one.
+---@param path string
+---@param cb fun(status: string?) the HTTP status, nil when nothing answered at all
+local function request(path, cb)
   local cmd = {
     "curl",
     "--silent",
@@ -206,15 +207,34 @@ function M.probe(cb)
   if M.api_key then
     vim.list_extend(cmd, { "--header", "Authorization: Bearer " .. M.api_key })
   end
-  cmd[#cmd + 1] = M.url .. "/health"
+  cmd[#cmd + 1] = M.url .. path
   vim.system(cmd, { text = true }, function(out)
     local status = vim.trim(out.stdout or "")
     if out.code ~= 0 or status == "000" or not status:match("^%d%d%d$") then
       status = nil
     end
     vim.schedule(function()
-      -- 200 once the model is usable, 503 while llama-server is loading it.
-      cb(status == "200", status)
+      cb(status)
+    end)
+  end)
+end
+
+--- Ask whether the server is ready for suggestions.
+---@param cb fun(ready: boolean, status: string?, path: string) the HTTP status `path` answered, nil when nothing did
+function M.probe(cb)
+  request("/health", function(status)
+    -- 200 once the model is usable, 503 while llama-server is loading it.
+    if status ~= "200" then
+      return cb(false, status, "/health")
+    end
+    -- llama-server answers /health without looking at --api-key, so a missing
+    -- or wrong key would only show as every suggestion failing in silence.
+    -- /props is cheap and does check it.
+    request("/props", function(props)
+      if props == "401" or props == "403" then
+        return cb(false, props, "/props")
+      end
+      cb(true, status, "/health")
     end)
   end)
 end
@@ -284,32 +304,59 @@ local function cannot_launch()
   end
 end
 
+---@class LlamaServerFlags
+---@field offline boolean
+---@field sleep_idle boolean
+
+local known_flags ---@type LlamaServerFlags?
+
+--- Which of the newer flags this llama-server understands, from its --help
+--- (asked once per session). An older one rejects an unknown flag before it
+--- does anything else, so neither may be passed blindly.
+---@param cb fun(flags: LlamaServerFlags)
+local function server_flags(cb)
+  if known_flags then
+    return cb(known_flags)
+  end
+  capture({ "llama-server", "--help" }, function(help)
+    known_flags = {
+      offline = help:find("--offline", 1, true) ~= nil,
+      sleep_idle = help:find("--sleep-idle-seconds", 1, true) ~= nil,
+    }
+    cb(known_flags)
+  end)
+end
+
+-- Per port, the pid of a server this Neovim spawned that has not exited yet.
+-- Unlike the pid file, this cannot name some other process that reused the pid.
+local running = {} ---@type table<integer, integer>
+
 --- Spawn a detached llama-server for the configured URL.
----@param offline boolean only use model files already on disk, never download
+---@param extra string[] flags to go before the model arguments
 ---@param on_exit fun(code: integer) if it exits while this Neovim runs
 ---@return string? err
-local function spawn(offline, on_exit)
-  -- Later arguments win. The idle unload is a default the model arguments may
+local function spawn(extra, on_exit)
+  -- Later arguments win: `extra` holds defaults the model arguments may
   -- override; host and port come last because they have to match the URL.
-  local args = { "--sleep-idle-seconds", "1800" }
-  if offline then
-    args[#args + 1] = "--offline"
-  end
-  vim.list_extend(args, model_args)
+  local args = vim.list_extend(vim.list_extend({}, extra), model_args)
   vim.list_extend(args, {
     "--host",
     (target.host:gsub("[%[%]]", "")),
     "--port",
     tostring(target.port),
-    "--log-file",
-    M.log_path(),
   })
 
+  -- The log is the server's own output rather than --log-file: llama-server
+  -- reports a bad argument before it gets to that flag, so the one message
+  -- that explains the failure would be lost.
+  local log = uv.fs_open(M.log_path(), "w", 420)
+  local port = target.port
   local handle, pid
   -- Detached, and deliberately outliving Neovim: loading the model takes a
   -- while, and every Neovim instance on the machine shares the one copy.
   handle, pid = uv.spawn("llama-server", {
     args = args,
+    stdio = { nil, log, log },
     -- Not Neovim's own cwd, which the server would keep pinned (on Windows,
     -- undeletable) for as long as it runs.
     cwd = uv.os_homedir(),
@@ -317,11 +364,18 @@ local function spawn(offline, on_exit)
     hide = true, -- no console window on Windows
   }, function(code)
     handle:close()
+    if running[port] == pid then
+      running[port] = nil
+    end
     on_exit(code)
   end)
+  if log then
+    uv.fs_close(log) -- the server has its own copy
+  end
   if not handle then
     return "llama-server failed to start: " .. tostring(pid)
   end
+  running[port] = pid
   handle:unref()
 
   local file = io.open(state_file("pid"), "w")
@@ -332,6 +386,7 @@ local function spawn(offline, on_exit)
 end
 
 local waiting ---@type integer? the `generation` the wait in progress is for
+local active ---@type LlamaAwaitOpts? that wait's options
 
 ---@class LlamaAwaitOpts
 ---@field launch boolean start a local server if nothing is listening
@@ -343,21 +398,32 @@ local waiting ---@type integer? the `generation` the wait in progress is for
 --- it will not.
 ---@param opts LlamaAwaitOpts
 local function await(opts)
-  if waiting == generation then
+  if waiting == generation and active then
+    -- Join the wait in progress, raised to what this request asks for: a
+    -- :LlamaServerStart during the silent startup probe must still launch,
+    -- and report what happens.
+    active.launch = active.launch or opts.launch
     if opts.verbose then
-      notify("Already waiting for the server at " .. M.url)
+      active.verbose, active.on_fail = true, opts.on_fail
+      notify(
+        ("Already waiting for the server at %s%s"):format(
+          M.url,
+          opts.launch and "; one is launched if it does not answer" or ""
+        )
+      )
     end
     return
   end
   local gen = generation
-  waiting = gen
+  waiting, active = gen, opts
   local started = uv.now()
   local spawned, announced = false, false
   local exit_code ---@type integer? once the server spawned for this wait has exited
   -- A launch first runs with --offline, so it starts only from files already
-  -- on disk. Downloading the model (several GB) takes a yes at a prompt.
+  -- on disk. Downloading the model (several GB) takes a typed yes.
   local offline = true
   local step
+  local offer_download
 
   -- Checked after every pause: once the server has been switched, this wait
   -- stops, and the one for the new server does the talking.
@@ -366,7 +432,7 @@ local function await(opts)
   end
 
   local function finish(err)
-    waiting = nil
+    waiting, active = nil, nil
     if err then
       opts.on_fail(err)
       return
@@ -401,59 +467,83 @@ local function await(opts)
     if why then
       return finish(("No llama.cpp server answers at %s, and %s"):format(M.url, why))
     end
-    local lock = state_file("lock")
-    if not try_lock(lock) then
-      return again() -- another Neovim is in the middle of launching one
-    end
-    launched_server(function(pid)
+    server_flags(function(flags)
       if not current() then
-        return unlock(lock)
+        return
       end
-      if pid then
+      if offline and not flags.offline then
+        return offer_download(false) -- no way to launch without risking a download
+      end
+      local lock = state_file("lock")
+      if not try_lock(lock) then
+        return again() -- another Neovim is in the middle of launching one
+      end
+      launched_server(function(pid)
+        if not current() then
+          return unlock(lock)
+        end
+        if pid then
+          unlock(lock)
+          return again() -- launched earlier and still on its way up: wait for that one
+        end
+        local extra = flags.sleep_idle and { "--sleep-idle-seconds", "1800" } or {}
+        if offline then
+          extra[#extra + 1] = "--offline"
+        end
+        local err = spawn(extra, function(code)
+          exit_code = code
+        end)
         unlock(lock)
-        return again() -- launched earlier and still on its way up: wait for that one
-      end
-      local err = spawn(offline, function(code)
-        exit_code = code
+        if err then
+          return finish(err)
+        end
+        spawned = true
+        again()
       end)
-      unlock(lock)
-      if err then
-        return finish(err)
-      end
-      spawned = true
-      again()
     end)
   end
 
-  -- The --offline launch exited before answering: most likely its model is
-  -- not on disk yet. (A llama-server too old for --offline ends up here as
-  -- well, and the launch that follows a yes works for it.)
-  local function offer_download()
-    local why = "llama-server could not start from the files on this machine,"
-      .. " most likely because its model has not been downloaded yet"
+  -- Downloading the model takes a yes. `missing`: the --offline launch exited
+  -- before answering, most likely because the model is not on disk (its error
+  -- does not say so). Otherwise this llama-server predates --offline, and
+  -- there is no telling whether a launch would download.
+  ---@param missing boolean
+  function offer_download(missing)
+    local why = missing
+        and ("llama-server could not start from the files on this machine, most likely because its model has not been downloaded yet (log: %s)"):format(
+          M.log_path()
+        )
+      or "This llama-server is too old for --offline, so Neovim cannot tell whether launching it would download its model"
     if not opts.verbose then
       -- Nobody asked for anything at startup, so nobody is asked to download.
-      return finish(("%s (see %s). :LlamaServerStart offers to download it."):format(why, M.log_path()))
+      return finish(why .. ". :LlamaServerStart asks before downloading.")
     end
     local model = model_args == DEFAULT_MODEL_ARGS and "Qwen2.5-Coder 7B (about 8 GB)"
       or "the model NVIM_LLAMA_SERVER_ARGS names"
-    local choice = vim.fn.confirm(("%s.\n\nDownload %s now?"):format(why, model), "&Download\n&Cancel", 2)
-    if not current() then
-      return
-    end
-    if choice ~= 1 then
-      return finish(("Nothing downloaded. What llama-server reported is in %s"):format(M.log_path()))
-    end
-    offline, spawned, announced, exit_code = false, false, false, nil
-    started = uv.now() -- the download gets the whole GIVE_UP_MS
-    launch()
+    warn(why .. ".")
+    -- A typed word, not a single key: this comes up seconds after the command,
+    -- often while the user is typing, and a stray letter must not start a
+    -- multi-GB download.
+    local question = missing and ("Download %s? Type yes to confirm: "):format(model)
+      or ("Launch it, downloading %s if it is missing? Type yes to confirm: "):format(model)
+    vim.ui.input({ prompt = question }, function(answer)
+      if not current() then
+        return
+      end
+      if vim.trim(answer or ""):lower() ~= "yes" then
+        return finish("Nothing downloaded")
+      end
+      offline, spawned, announced, exit_code = false, false, false, nil
+      started = uv.now() -- the download gets the whole GIVE_UP_MS
+      launch()
+    end)
   end
 
   step = function()
     if not current() then
       return
     end
-    M.probe(function(ready, status)
+    M.probe(function(ready, status, path)
       if not current() then
         return
       end
@@ -461,12 +551,14 @@ local function await(opts)
         finish()
       elseif status == "503" then
         again() -- a llama-server that is still loading its model
+      elseif status == "401" or status == "403" then
+        finish(("%s rejected the API key (HTTP %s on %s); check NVIM_LLAMA_API_KEY"):format(M.url, status, path))
       elseif status then
         -- Something answers, but nothing that waiting will make ready:
-        -- another service on that port, or a rejected API key.
-        finish(("%s answered HTTP %s on /health"):format(M.url, status))
+        -- another service on that port, most likely.
+        finish(("%s answered HTTP %s on %s"):format(M.url, status, path))
       elseif spawned and exit_code and offline then
-        offer_download()
+        offer_download(true)
       elseif spawned and exit_code then
         finish(("llama-server exited with code %d before answering; see %s"):format(exit_code, M.log_path()))
       elseif spawned then
@@ -561,13 +653,27 @@ end
 --- Stop the llama-server on the configured port, whoever started it. Other
 --- llama-servers on the machine, and anything that is not one, are left alone.
 function M.stop()
+  -- A connect or launch still waiting must not finish after this: it would
+  -- turn suggestions back on, or take the kill below for a missing model and
+  -- offer to download it.
+  generation = generation + 1
   if not target.is_local then
     return notify(("%s is not on this machine, so no server was stopped"):format(M.url))
   end
   listener_pids(function(pids, err)
     if #pids == 0 then
-      -- Killing is strictly by port. A server that has not opened its port
-      -- yet is only reported: a remembered pid is not proof enough to kill.
+      -- One this Neovim spawned and saw no exit from is surely still that
+      -- process, even before it opens its port (loading, or downloading).
+      local own = running[target.port]
+      if own then
+        local ok, kill_err = uv.kill(own, "sigterm")
+        if ok then
+          return notify("llama-server stopped before it finished starting")
+        end
+        return warn(("Could not stop llama-server (pid %d): %s"):format(own, tostring(kill_err)))
+      end
+      -- Otherwise killing is strictly by port. A server that has not opened
+      -- its port yet is only reported: a remembered pid is not proof enough.
       return launched_server(function(pid)
         if err then
           notify(err)

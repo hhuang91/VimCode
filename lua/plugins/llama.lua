@@ -89,10 +89,42 @@ return {
         end
       end
 
+      -- Whether accepting the hint would insert anything. llama.vim reports a
+      -- hint as shown even for an empty or blank response, which it refuses
+      -- to accept; claiming <Tab> for one would swallow the key. Its verdict
+      -- is script-local, so read what it drew: the first line as virt_text
+      -- (with the rest of the current line appended), more as virt_lines.
+      local function hint_acceptable()
+        if not vim.fn["llama#is_fim_hint_shown"]() then
+          return false
+        end
+        local ns = vim.api.nvim_get_namespaces().vt_fim
+        local first, rest, row, col
+        for _, mark in ipairs(ns and vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, { details = true }) or {}) do
+          local details = mark[4]
+          if details.virt_text then
+            first, row, col = (details.virt_text[1] or {})[1] or "", mark[2], mark[3]
+          elseif details.virt_lines then
+            rest = vim.tbl_map(function(line)
+              return (line[1] or {})[1] or ""
+            end, details.virt_lines)
+          end
+        end
+        if not first then
+          return true -- drawn some other way (a newer llama.vim?): trust the flag
+        end
+        rest = rest or {}
+        local after = (vim.api.nvim_buf_get_lines(0, row, row + 1, false)[1] or ""):sub(col + 1)
+        if #rest == 0 and first == after then
+          return false -- an empty response: only the existing rest of the line
+        end
+        return table.concat(vim.list_extend({ first }, rest), "\n"):find("%S") ~= nil
+      end
+
       -- LazyVim's blink.cmp <Tab> runs this after "accept the menu item" and
       -- before falling back to a literal tab.
       LazyVim.cmp.actions.ai_accept = function()
-        if vim.fn["llama#is_fim_hint_shown"]() then
+        if hint_acceptable() then
           LazyVim.create_undo()
           -- blink's mappings are <expr>, where the buffer cannot be changed.
           vim.schedule(function()

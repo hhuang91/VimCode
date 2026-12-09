@@ -160,7 +160,7 @@ Where the server comes from is up to you:
 
 - __`:LlamaServerStart`__ launches a local server in the background and
   connects to it, for when you want suggestions now and none is running. If
-  the model has not been downloaded yet, it asks before downloading it.
+  the model has not been downloaded yet, it asks first: type `yes` to download.
 - __`NVIM_LLAMA_AUTOSTART=1`__ does the same at every start, on machines where
   you want it to just be there. It never downloads: until the model is on
   disk, it says so and leaves the download to `:LlamaServerStart`.
@@ -186,8 +186,10 @@ brew install llama.cpp        # MacOS / Linux
 A server launched by Neovim runs Qwen2.5-Coder 7B: an ~8 GB download the first
 time, which happens only after you say yes, then about 9 GB of GPU memory while
 the model is loaded. A launch starts llama-server with `--offline`, so it only
-uses model files already on disk; the download prompt appears when that fails,
-and answering yes launches it again without `--offline`. It keeps running
+uses model files already on disk; the download question appears when that
+fails, and typing `yes` launches it again without `--offline`. A llama-server
+too old for `--offline` gets the question before every launch, since there is
+no telling whether it would download. It keeps running
 after Neovim exits, so every Neovim on the machine shares one copy and
 reopening the editor costs nothing. It unloads the model after 30 idle minutes
 (the next suggestion then takes about 15 seconds while it reloads), and
